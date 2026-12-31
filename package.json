@@ -1,0 +1,17 @@
+{
+  "name": "civ-sim",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A Minecraft Java Edition bot with Mineflayer Pathfinder.",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env bot.js",
+    "check": "node --check bot.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "mineflayer": "^4.39.1",
+    "mineflayer-pathfinder": "^2.4.5"
+  }
+}
