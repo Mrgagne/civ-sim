@@ -78,4 +78,17 @@ The adapter uses the same JSON socket as the terminal console. It presents the a
 
 Set `OLLAMA_URL` to the base URL of your Ollama server and `OLLAMA_MODEL` to a model with tool calling enabled. With the bot service running, use `npm run chief`.
 
-Each launch asks the chief to collect 4 sand from scratch. The chief gets the current workforce and picks a bot using the MCP tools. The harness waits for each assigned task and gives the chief the report before accepting another assignment. The goal counts sand added to bot inventories during the run. One run assigns at most four mining tasks and stops if it cannot reach the goal within that limit.
+Each launch starts with a hint to call `get_civilization_state`. The chief decides what to do after inspecting the state. It can delegate work to multiple bots and use reports to decide what to do next. The experiment allows up to four mining assignments, each for up to four blocks, with one task in flight per bot. The run ends when the chief finishes or the experiment reaches its limit.
+
+### Observe a chief run
+
+`npm run chief` prints the live timeline with timestamps, task IDs, bot names, and collection results. It saves each run as a JSON Lines file in `.civ-sim/runs/`. Each record includes the run ID. Task records also include the task ID and whether this chief run assigned the work. The timeline includes bot activity observed during the run, including tasks submitted through the terminal.
+
+```sh
+npm run timeline -- list
+npm run timeline -- latest
+npm run timeline -- latest --follow
+npm run timeline -- RUN_ID
+```
+
+Run `latest --follow` after the chief starts to watch from another terminal. It exits when the run records its final result. Use the ID from `list` to replay an earlier run. Times shown are UTC.

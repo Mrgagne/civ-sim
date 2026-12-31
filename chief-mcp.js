@@ -126,7 +126,7 @@ server.registerTool('delegate_mining_task', {
   }),
   outputSchema: taskReport
 }, async params => {
-  const { task } = await requestBotService('mine', params)
+  const { task } = await requestBotService('mine', { ...params, runId: process.env.CIV_SIM_RUN_ID })
   return summarizeTask(task)
 })
 

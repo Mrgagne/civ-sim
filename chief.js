@@ -4,21 +4,22 @@ const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
+const { createTimeline, observeBots } = require('./timeline')
 
-const goal = { block: 'sand', count: 4 }
+const startingHint = 'Start by using get_civilization_state to see what is happening.'
 const maxModelTurns = 12
 const maxMiningTasks = 4
+const maxBlocksPerTask = 4
 const taskReportTimeoutMs = 150000
 const pendingStates = new Set(['queued', 'running'])
 
 const systemPrompt = [
   'You are the chief of a small Minecraft civilization.',
-  'Meet the current collection objective by delegating mining work to a ready bot.',
-  'Choose exactly one tool call at a time. Use the supplied initial state to choose a bot.',
-  'Use delegate_mining_task with the objective block and a count equal to the remaining items needed.',
-  'The harness waits for the assigned task and returns its report before you decide again.',
-  'Count only items collected in this run. Use the report to decide whether more work is needed.',
-  'If the work is blocked, briefly describe the blocker.'
+  'Decide what work would help the civilization based on its state and task reports.',
+  'Use get_civilization_state to see the bots and their workload.',
+  'Use delegate_mining_task to assign mining work to a bot.',
+  'Use get_task_report to check the status and outcome of an assignment.',
+  'Briefly report the outcome when you have finished or progress is blocked.'
 ].join(' ')
 
 async function callTool(client, name, args = {}) {
@@ -30,12 +31,12 @@ async function callTool(client, name, args = {}) {
   return response.structuredContent
 }
 
-async function askChief(url, model, messages, tools) {
+async function askChief(url, model, messages, tools, signal) {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, think: false, stream: false, messages, tools, options: { temperature: 0 } }),
-    signal: AbortSignal.timeout(60000)
+    signal: AbortSignal.any([signal, AbortSignal.timeout(60000)])
   })
   if (!response.ok) throw new Error(`Ollama returned HTTP ${response.status}. ${await response.text()}`)
   const { message } = await response.json()
@@ -43,103 +44,165 @@ async function askChief(url, model, messages, tools) {
   return message
 }
 
-async function waitForTask(client, taskId) {
-  const deadline = performance.now() + taskReportTimeoutMs
-  while (performance.now() < deadline) {
-    const report = await callTool(client, 'get_task_report', { taskId })
-    if (!pendingStates.has(report.state)) return report
-    await delay(1000)
-  }
-  throw new Error(`Task ${taskId} is still pending. Check its report before submitting more work.`)
-}
-
 function toolMessage(name, result) {
   return { role: 'tool', tool_name: name, content: JSON.stringify(result) }
 }
 
-async function collectSand(client, url, model) {
+async function runChief(client, url, model, timeline, signal) {
   const { tools: availableTools } = await client.listTools()
   const tools = availableTools.map(({ name, description, inputSchema }) => ({
     type: 'function', function: { name, description, parameters: inputSchema }
   }))
-  const initialState = await callTool(client, 'get_civilization_state')
-  if (!initialState.bots.length) throw new Error('No bots are ready for work.')
-  const messages = [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: JSON.stringify({ objective: goal, collectedThisRun: 0, initialState }) }
-  ]
-
-  let collected = 0
+  const pending = new Map()
   let assignedTasks = 0
-  let turnsWithoutTool = 0
-  for (let turn = 0; turn < maxModelTurns; turn++) {
-    const message = await askChief(url, model, messages, tools)
-    messages.push(message)
-    const calls = message.tool_calls || []
-    if (!calls.length) {
-      if (++turnsWithoutTool >= 2) {
-        throw new Error(`The chief stopped after collecting ${collected}/${goal.count} ${goal.block}. ${message.content || ''}`)
-      }
-      messages.push({ role: 'user', content: `There are ${goal.count - collected} ${goal.block} still needed. Make one tool call to continue.` })
-      continue
-    }
-    turnsWithoutTool = 0
 
-    if (calls.length !== 1) {
-      for (const call of calls) {
-        messages.push(toolMessage(call.function.name, { error: 'Send one tool call at a time.' }))
-      }
-      continue
-    }
-
-    const { name, arguments: args } = calls[0].function
-    if (name === 'get_civilization_state' || name === 'get_task_report') {
-      messages.push(toolMessage(name, await callTool(client, name, args)))
-      continue
-    }
-
-    const remaining = goal.count - collected
-    if (name !== 'delegate_mining_task' || typeof args?.bot !== 'string' || args.block !== goal.block ||
-        !Number.isSafeInteger(args.count) || args.count < 1 || args.count > remaining) {
-      messages.push(toolMessage(name, { error: `Assign a bot to mine between 1 and ${remaining} ${goal.block}.` }))
-      continue
-    }
-
-    console.log(`Chief assigns ${args.bot} to mine ${args.count} ${args.block}.`)
-    const task = await callTool(client, name, args)
-    assignedTasks++
-    console.log(`Waiting for task ${task.taskId}.`)
-    const report = await waitForTask(client, task.taskId)
-    const mined = report.outcome?.mined ?? 0
-    const pickedUp = report.outcome?.collected ?? 0
-    collected += pickedUp
-    console.log(`Task ${report.taskId} ${report.state}. Mined ${mined}, collected ${pickedUp}. Goal progress ${collected}/${goal.count}.`)
-    if (report.outcome?.reason || report.error?.message) console.log(report.outcome?.reason || report.error?.message)
-    if (collected >= goal.count) {
-      console.log(`Goal met. Collected ${collected} ${goal.block}.`)
-      return
-    }
-    if (assignedTasks >= maxMiningTasks) break
-
-    messages.push(toolMessage(name, { report, collectedThisRun: collected, stillNeeded: goal.count - collected }))
+  function progress() {
+    const inFlight = Array.from(pending.values(), ({ task }) => ({
+      taskId: task.taskId, bot: task.bot, objective: task.objective
+    }))
+    return { inFlight }
   }
 
-  throw new Error(`Stopped at the run limit after collecting ${collected}/${goal.count} ${goal.block}.`)
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: startingHint }
+  ]
+
+  function publishReports(reports) {
+    if (reports.length > 0) {
+      messages.push({ role: 'user', content: JSON.stringify({ reports, progress: progress() }) })
+    }
+  }
+
+  async function readReports(waitFor) {
+    if (waitFor !== undefined && pending.size > 0) {
+      const taskIds = [...pending.keys()]
+      const target = waitFor === 'any' ? taskIds : [waitFor]
+      timeline.record('chief.waiting', `Chief is waiting for reports from task(s) ${target.join(', ')}.`, { taskIds: target })
+    }
+
+    const finished = []
+    while (pending.size > 0) {
+      signal.throwIfAborted()
+      const reports = await Promise.all([...pending.keys()].map(taskId => callTool(client, 'get_task_report', { taskId })))
+      for (const report of reports) {
+        const { taskId } = report
+        if (pendingStates.has(report.state)) {
+          if (performance.now() >= pending.get(taskId).deadline) {
+            throw new Error(`Task ${taskId} is still pending. Check its report before submitting more work.`)
+          }
+          continue
+        }
+        pending.delete(taskId)
+        finished.push(report)
+        const mined = report.outcome?.mined ?? 0
+        const pickedUp = report.outcome?.collected ?? 0
+        timeline.record('chief.report', `Chief received the report. Mined ${mined}, collected ${pickedUp}.`, {
+          taskId, bot: report.bot, report
+        })
+      }
+      if (waitFor === undefined || (waitFor === 'any' ? finished.length > 0 : !pending.has(waitFor)) || pending.size === 0) break
+      await delay(1000, undefined, { signal })
+    }
+    return finished
+  }
+
+  async function delegate(args) {
+    const { inFlight } = progress()
+    if (assignedTasks >= maxMiningTasks) return { error: 'The run has reached its task limit.' }
+    if (typeof args?.bot !== 'string' || !args.bot.trim() || typeof args.block !== 'string' || !args.block.trim() ||
+        !Number.isSafeInteger(args.count) || args.count < 1 || args.count > maxBlocksPerTask) {
+      return { error: `Provide a bot, a block name, and a count between 1 and ${maxBlocksPerTask} for this experiment.` }
+    }
+    const bot = args.bot.trim().toLowerCase()
+    if (inFlight.some(task => task.bot.toLowerCase() === bot)) {
+      return { error: `${args.bot} already has a task in this run. Choose a different bot or wait for its report.` }
+    }
+
+    signal.throwIfAborted()
+    const task = await callTool(client, 'delegate_mining_task', args)
+    pending.set(task.taskId, { task, deadline: performance.now() + taskReportTimeoutMs })
+    assignedTasks++
+    timeline.recordAssignment({ taskId: task.taskId, bot: task.bot, ...task.objective })
+    return { task }
+  }
+
+  for (let turn = 0; turn < maxModelTurns; turn++) {
+    signal.throwIfAborted()
+    publishReports(await readReports())
+    if (assignedTasks >= maxMiningTasks) break
+    timeline.record('chief.deciding', 'Chief is deciding what to do next.', progress())
+    const message = await askChief(url, model, messages, tools, signal)
+    messages.push(message)
+    if (message.content?.trim()) timeline.record('chief.message', `Chief says: ${message.content.trim()}`)
+    const calls = message.tool_calls || []
+    if (!calls.length) {
+      if (pending.size > 0) {
+        publishReports(await readReports('any'))
+        continue
+      }
+      timeline.record('run.completed', `Chief finished after assigning ${assignedTasks} task(s).`, { assignedTasks, reason: 'chief_finished' })
+      return
+    }
+
+    const reports = await readReports()
+    const includesAssignment = calls.some(call => call.function.name === 'delegate_mining_task')
+    for (const { function: { name, arguments: args } } of calls) {
+      let result
+      switch (name) {
+        case 'get_civilization_state':
+          result = await callTool(client, name, args)
+          timeline.record('chief.inspected_state', 'Chief checked the civilization state.', { bots: result.bots })
+          break
+        case 'get_task_report':
+          if (!includesAssignment && pending.has(args?.taskId)) reports.push(...await readReports(args.taskId))
+          result = await callTool(client, name, args)
+          break
+        case 'delegate_mining_task':
+          result = await delegate(args)
+          break
+        default:
+          result = { error: 'Use one of the available MCP tools.' }
+      }
+      messages.push(toolMessage(name, { ...result, progress: progress() }))
+    }
+    publishReports(reports)
+  }
+
+  while (pending.size > 0) await readReports('any')
+  timeline.record('run.completed', `Chief reached the run limit after assigning ${assignedTasks} task(s).`, { assignedTasks, reason: 'run_limit' })
 }
 
 async function main() {
   const url = new URL('/api/chat', process.env.OLLAMA_URL || 'http://localhost:11434')
   const model = process.env.OLLAMA_MODEL || 'qwen3.5:4b'
+  const timeline = createTimeline()
+  const interruption = new AbortController()
+  const interrupt = () => interruption.abort(new Error('Chief interrupted. An assigned bot task may still be running.'))
   const client = new Client({ name: 'civ-sim-chief-loop', version: '0.1.0' })
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [join(__dirname, 'chief-mcp.js')]
+    args: [join(__dirname, 'chief-mcp.js')],
+    env: { CIV_SIM_RUN_ID: timeline.runId }
   })
+  process.once('SIGINT', interrupt)
+  process.once('SIGTERM', interrupt)
+  let closeObserver
   try {
+    console.log(`Timeline (UTC): ${timeline.filePath}`)
+    timeline.record('run.started', `Chief using ${model}. ${startingHint}`, { model, startingHint })
+    closeObserver = await observeBots(timeline)
     await client.connect(transport)
-    console.log(`Chief using ${model}. Goal to collect ${goal.count} ${goal.block}.`)
-    await collectSand(client, url, model)
+    await runChief(client, url, model, timeline, interruption.signal)
+  } catch (error) {
+    process.exitCode = 1
+    const reason = interruption.signal.reason?.message || error.message
+    timeline.record('run.stopped', `Chief stopped. ${reason}`, { reason })
   } finally {
+    closeObserver?.()
+    timeline.close()
+    process.off('SIGINT', interrupt)
+    process.off('SIGTERM', interrupt)
     await client.close()
   }
 }

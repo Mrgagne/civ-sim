@@ -27,10 +27,11 @@ async function startTaskConsole(executeMining) {
   let nextTaskId = 1
 
   function report(message, event) {
-    console.log(message)
+    if (message) console.log(message)
+    const json = `${JSON.stringify(event)}\n`
     for (const { socket, mode } of clients) {
-      if (mode === 'text') socket.write(`${message}\n`)
-      if (mode === 'json') socket.write(`${JSON.stringify(event)}\n`)
+      if (mode === 'text' && message) socket.write(`${message}\n`)
+      if (mode === 'json') socket.write(json)
     }
   }
 
@@ -55,7 +56,9 @@ async function startTaskConsole(executeMining) {
       report(`${label} Mining ${task.count} ${task.blockName}.`, { event: 'task.started', task })
       try {
         const onProgress = activity => {
-          if (task.state === 'running') task.activity = activity
+          if (task.state !== 'running' || task.activity === activity) return
+          task.activity = activity
+          report(null, { event: 'task.progress', task })
         }
         const result = await executeMining(state, task, onProgress)
         if (!state.signal.aborted) {
@@ -103,10 +106,13 @@ async function startTaskConsole(executeMining) {
         return respond({ result: { task } })
       }
       case 'mine': {
-        const { bot: name, block: blockName, count } = params
+        const { bot: name, block: blockName, count, runId } = params
         if (typeof name !== 'string' || !name.trim() || typeof blockName !== 'string' || !blockName.trim() ||
             !Number.isSafeInteger(count) || count < 1) {
           return fail('invalid_params', 'Provide bot and block names and a positive whole-number count.')
+        }
+        if (runId !== undefined && (typeof runId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(runId))) {
+          return fail('invalid_params', 'Invalid chief run ID.')
         }
         const state = bots.get(name.toLowerCase())
         if (!state) return fail('bot_unavailable', `Bot ${name} is not ready. Use status to list ready bots.`)
@@ -115,6 +121,7 @@ async function startTaskConsole(executeMining) {
         }
 
         const task = { id: nextTaskId++, bot: state.bot.username, blockName, count, state: 'queued' }
+        if (runId !== undefined) task.runId = runId
         activeTasks.set(task.id, task)
         state.queue.push(task)
         respond({ result: { task } })
