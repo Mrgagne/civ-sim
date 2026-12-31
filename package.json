@@ -9,7 +9,7 @@
     "chief": "node --env-file-if-exists=.env chief.js",
     "chief:mcp": "node chief-mcp.js",
     "timeline": "node timeline.js",
-    "check": "node --check bot.js && node --check block-claims.js && node --check skills/mine-blocks.js && node --check task-console.js && node --check control.js && node --check chief-mcp.js && node --check chief.js && node --check timeline.js"
+    "check": "node --check bot.js && node --check block-claims.js && node --check skills/mine-blocks.js && node --check skills/explore.js && node --check skills/walk-to-goal.js && node --check task-types.js && node --check task-console.js && node --check control.js && node --check chief-mcp.js && node --check chief.js && node --check timeline.js"
   },
   "engines": {
     "node": ">=22"

@@ -5,20 +5,23 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
 const { createTimeline, observeBots } = require('./timeline')
+const { directions } = require('./task-types')
 
 const startingHint = 'Start by using get_civilization_state to see what is happening.'
 const maxModelTurns = 12
-const maxMiningTasks = 4
-const maxBlocksPerTask = 4
+const maxTasks = 4
 const taskReportTimeoutMs = 150000
 const pendingStates = new Set(['queued', 'running'])
+const assignmentTools = new Set(['delegate_mining_task', 'delegate_exploration_task'])
 
 const systemPrompt = [
   'You are the chief of a small Minecraft civilization.',
   'Decide what work would help the civilization based on its state and task reports.',
   'Use get_civilization_state to see the bots and their workload.',
   'Use delegate_mining_task to assign mining work to a bot.',
+  'Use delegate_exploration_task to move a bot in a cardinal direction, such as when a search finds no targets.',
   'Use get_task_report to check the status and outcome of an assignment.',
+  'Use each outcome status and detail to decide the next step.',
   'Briefly report the outcome when you have finished or progress is blocked.'
 ].join(' ')
 
@@ -95,9 +98,7 @@ async function runChief(client, url, model, timeline, signal) {
         }
         pending.delete(taskId)
         finished.push(report)
-        const mined = report.outcome?.mined ?? 0
-        const pickedUp = report.outcome?.collected ?? 0
-        timeline.record('chief.report', `Chief received the report. Mined ${mined}, collected ${pickedUp}.`, {
+        timeline.record('chief.report', `Chief received the task report. ${report.outcome.status}. ${report.outcome.detail}`, {
           taskId, bot: report.bot, report
         })
       }
@@ -107,12 +108,21 @@ async function runChief(client, url, model, timeline, signal) {
     return finished
   }
 
-  async function delegate(args) {
+  async function delegate(tool, args) {
     const { inFlight } = progress()
-    if (assignedTasks >= maxMiningTasks) return { error: 'The run has reached its task limit.' }
-    if (typeof args?.bot !== 'string' || !args.bot.trim() || typeof args.block !== 'string' || !args.block.trim() ||
-        !Number.isSafeInteger(args.count) || args.count < 1 || args.count > maxBlocksPerTask) {
-      return { error: `Provide a bot, a block name, and a count between 1 and ${maxBlocksPerTask} for this experiment.` }
+    if (assignedTasks >= maxTasks) return { error: 'The run has reached its task limit.' }
+    if (typeof args?.bot !== 'string' || !args.bot.trim()) return { error: 'Provide a bot name.' }
+    if (tool === 'delegate_mining_task' && (
+      typeof args.block !== 'string' || !args.block.trim() ||
+      !Number.isSafeInteger(args.count) || args.count < 1
+    )) {
+      return { error: 'Provide a block name and a positive whole-number count.' }
+    }
+    if (tool === 'delegate_exploration_task' && (
+      typeof args.direction !== 'string' || !Object.hasOwn(directions, args.direction) ||
+      !Number.isSafeInteger(args.distance) || args.distance < 1
+    )) {
+      return { error: 'Provide a cardinal direction and a positive whole-number distance.' }
     }
     const bot = args.bot.trim().toLowerCase()
     if (inFlight.some(task => task.bot.toLowerCase() === bot)) {
@@ -120,17 +130,22 @@ async function runChief(client, url, model, timeline, signal) {
     }
 
     signal.throwIfAborted()
-    const task = await callTool(client, 'delegate_mining_task', args)
+    let task
+    try {
+      task = await callTool(client, tool, args)
+    } catch (error) {
+      return { error: error.message }
+    }
     pending.set(task.taskId, { task, deadline: performance.now() + taskReportTimeoutMs })
     assignedTasks++
-    timeline.recordAssignment({ taskId: task.taskId, bot: task.bot, ...task.objective })
+    timeline.recordAssignment(task)
     return { task }
   }
 
   for (let turn = 0; turn < maxModelTurns; turn++) {
     signal.throwIfAborted()
     publishReports(await readReports())
-    if (assignedTasks >= maxMiningTasks) break
+    if (assignedTasks >= maxTasks) break
     timeline.record('chief.deciding', 'Chief is deciding what to do next.', progress())
     const message = await askChief(url, model, messages, tools, signal)
     messages.push(message)
@@ -146,7 +161,7 @@ async function runChief(client, url, model, timeline, signal) {
     }
 
     const reports = await readReports()
-    const includesAssignment = calls.some(call => call.function.name === 'delegate_mining_task')
+    const includesAssignment = calls.some(call => assignmentTools.has(call.function.name))
     for (const { function: { name, arguments: args } } of calls) {
       let result
       switch (name) {
@@ -159,7 +174,8 @@ async function runChief(client, url, model, timeline, signal) {
           result = await callTool(client, name, args)
           break
         case 'delegate_mining_task':
-          result = await delegate(args)
+        case 'delegate_exploration_task':
+          result = await delegate(name, args)
           break
         default:
           result = { error: 'Use one of the available MCP tools.' }

@@ -9,6 +9,7 @@ const { createInterface } = require('node:readline')
 const { StringDecoder } = require('node:string_decoder')
 const { setTimeout: delay } = require('node:timers/promises')
 const { controlSocket } = require('./task-console')
+const { taskObjective, describeObjective } = require('./task-types')
 
 const runsDirectory = join(__dirname, '.civ-sim', 'runs')
 
@@ -36,10 +37,10 @@ function createTimeline() {
     runId,
     filePath,
     record,
-    recordAssignment({ taskId, bot, block, count }) {
+    recordAssignment({ taskId, bot, objective }) {
       if (recordedAssignments.has(taskId)) return
-      record('chief.assigned', `Chief assigned ${count} ${block}.`, {
-        taskId, bot, assignedByChief: true, objective: { block, count }
+      record('chief.assigned', `Chief assigned ${bot} to ${describeObjective(objective)}.`, {
+        taskId, bot, assignedByChief: true, objective
       })
       recordedAssignments.add(taskId)
     },
@@ -59,20 +60,16 @@ function recordBotEvent(timeline, { event, task, bot }) {
   switch (event) {
     case 'task.queued':
       if (assignedByChief) {
-        return timeline.recordAssignment({ taskId: task.id, bot: task.bot, block: task.blockName, count: task.count })
+        return timeline.recordAssignment({ taskId: task.id, bot: task.bot, objective: taskObjective(task) })
       }
-      return timeline.record(event, `Queued ${task.count} ${task.blockName} outside this chief run.`, details)
+      return timeline.record(event, `Queued to ${describeObjective(taskObjective(task))} outside this chief run.`, details)
     case 'task.started':
     case 'task.progress':
       return timeline.record(event, `${task.activity}.`, details)
-    case 'task.finished': {
-      const { mined, collected, stopReason } = task.result
-      const reason = stopReason ? ` ${stopReason}` : ''
-      return timeline.record(event, `Mined ${mined}/${task.count} ${task.blockName}. Collected ${collected}.${reason}`, details)
-    }
+    case 'task.finished':
     case 'task.failed':
-    case 'task.canceled':
-      return timeline.record(event, `${task.state}. ${task.error.message}`, details)
+    case 'task.died':
+      return timeline.record(event, `${task.result.status}. ${task.result.detail}`, details)
   }
 }
 

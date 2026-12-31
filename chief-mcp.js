@@ -6,6 +6,7 @@ const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js')
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
 const { z } = require('zod')
 const { controlSocket } = require('./task-console')
+const { taskStatuses, defaultSearchDistance, directions, taskObjective, describeObjective } = require('./task-types')
 
 function requestBotService(method, params = {}) {
   return new Promise((resolve, reject) => {
@@ -16,7 +17,7 @@ function requestBotService(method, params = {}) {
     const timeout = setTimeout(() => finish(connectionError('Timed out waiting for the bot service.')), 5000)
 
     function connectionError(message) {
-      if (sent && method === 'mine') {
+      if (sent && (method === 'mine' || method === 'explore')) {
         return new Error(`${message} The task may have been queued. Check the civilization state before submitting it again.`)
       }
       return new Error(message)
@@ -55,15 +56,24 @@ function requestBotService(method, params = {}) {
 }
 
 const taskId = z.int().positive()
+const direction = z.enum(Object.keys(directions))
 const taskReport = z.object({
   taskId,
   bot: z.string(),
-  objective: z.object({ block: z.string(), count: z.int().positive() }),
-  state: z.enum(['queued', 'running', 'completed', 'partial', 'failed', 'canceled']),
+  skill: z.enum(['mine', 'explore']),
+  objective: z.union([
+    z.object({ block: z.string(), count: z.int().positive() }),
+    z.object({ direction, distance: z.int().positive() })
+  ]),
+  state: z.enum(['queued', 'running', ...taskStatuses]),
   outcome: z.object({
-    mined: z.int().nonnegative(),
-    collected: z.int().nonnegative(),
-    reason: z.string().optional()
+    status: z.enum(taskStatuses),
+    detail: z.string(),
+    mined: z.int().nonnegative().optional(),
+    collected: z.int().nonnegative().optional(),
+    reason: z.string().optional(),
+    distanceReached: z.int().nonnegative().optional(),
+    position: z.object({ x: z.int(), y: z.int(), z: z.int(), dimension: z.string() }).optional()
   }).optional(),
   error: z.object({ code: z.string(), message: z.string() }).optional()
 })
@@ -72,23 +82,18 @@ function summarizeTask(task) {
   const report = {
     taskId: task.id,
     bot: task.bot,
-    objective: { block: task.blockName, count: task.count },
+    skill: task.skill,
+    objective: taskObjective(task),
     state: task.state
   }
-  let text = `Task ${task.id} is ${task.state}. ${task.bot} was assigned to mine ${task.count} ${task.blockName}.`
+  let text = `Task ${task.id} is ${task.state}. ${task.bot} was assigned to ${describeObjective(report.objective)}.`
   if (task.result) {
-    const { mined, collected, stopReason } = task.result
-    report.outcome = { mined, collected }
-    text += ` Mined ${mined} of ${task.count} and collected ${collected} item(s).`
-    if (stopReason) {
-      report.outcome.reason = stopReason
-      text += ` ${stopReason}`
-    }
+    const { stopReason, ...outcome } = task.result
+    report.outcome = outcome
+    if (stopReason) report.outcome.reason = stopReason
+    text += ` ${outcome.detail}`
   }
-  if (task.error) {
-    report.error = task.error
-    text += ` ${task.error.message}`
-  }
+  if (task.error) report.error = task.error
   return { content: [{ type: 'text', text }], structuredContent: report }
 }
 
@@ -118,7 +123,7 @@ server.registerTool('get_civilization_state', {
 })
 
 server.registerTool('delegate_mining_task', {
-  description: 'Assign a bot a block type and break count. Returns a task ID to check later. The bot chooses targets and attempts to collect the drops.',
+  description: `Assign a bot a block type and break count. The bot searches loaded chunks within ${defaultSearchDistance} blocks and attempts to collect drops. Returns a task ID to check later.`,
   inputSchema: z.object({
     bot: z.string().trim().min(1).describe('A bot name from get_civilization_state.'),
     block: z.string().trim().min(1).describe('A Minecraft block name such as sand or dirt.'),
@@ -130,9 +135,22 @@ server.registerTool('delegate_mining_task', {
   return summarizeTask(task)
 })
 
+server.registerTool('delegate_exploration_task', {
+  description: 'Have a bot travel in a cardinal direction for a given distance. Returns a task ID. The finished report gives the distance reached and end position when available.',
+  inputSchema: z.object({
+    bot: z.string().trim().min(1).describe('A bot name from get_civilization_state.'),
+    direction: direction.describe('The direction to travel.'),
+    distance: z.int().positive().describe('Horizontal distance to travel in blocks.')
+  }),
+  outputSchema: taskReport
+}, async params => {
+  const { task } = await requestBotService('explore', { ...params, runId: process.env.CIV_SIM_RUN_ID })
+  return summarizeTask(task)
+})
+
 server.registerTool('get_task_report', {
-  description: 'Check whether an assigned task is queued, running, or finished, and see its verified mined and collected totals when available.',
-  inputSchema: z.object({ taskId: taskId.describe('The ID returned by delegate_mining_task.') }),
+  description: 'Check an assigned task. Finished tasks report completed, partial, failed, or died, with a detail and any measured results. Use the report to decide the next task.',
+  inputSchema: z.object({ taskId: taskId.describe('The ID returned by an assignment tool.') }),
   outputSchema: taskReport,
   annotations: { readOnlyHint: true }
 }, async params => {

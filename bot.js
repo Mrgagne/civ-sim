@@ -7,6 +7,7 @@ const mineflayer = require('mineflayer')
 const { Movements, pathfinder } = require('mineflayer-pathfinder')
 const { createBlockClaims } = require('./block-claims')
 const { mineBlocks } = require('./skills/mine-blocks')
+const { explore } = require('./skills/explore')
 const { startTaskConsole } = require('./task-console')
 
 const avoidSpawnRadius = 16
@@ -67,6 +68,10 @@ function connectBot(username) {
 
 async function prepareBot({ bot, ready }) {
   await ready
+  if (bot.registry.version['>=']('1.21') && bot.physics.playerHalfWidth === 0.3) {
+    // Match the server's float player width so the bot stops outside block faces.
+    bot.physics.playerHalfWidth = Math.fround(0.6) / 2
+  }
   const movements = new Movements(bot)
   movements.canDig = false
   movements.scafoldingBlocks = []
@@ -78,8 +83,11 @@ async function prepareBot({ bot, ready }) {
 }
 
 async function run() {
-  const tasks = await startTaskConsole(({ bot, signal }, { blockName, count }, onProgress) => {
-    return mineBlocks(bot, blockName, count, { avoidSpawnRadius, claims, signal, onProgress })
+  const tasks = await startTaskConsole(({ bot, signal }, task, onProgress) => {
+    if (task.skill === 'explore') {
+      return explore(bot, task.direction, task.distance, { signal, onProgress })
+    }
+    return mineBlocks(bot, task.blockName, task.count, { avoidSpawnRadius, claims, signal, onProgress })
   })
   console.log(`Connecting to ${host}:${port} using ${auth} authentication. Open another terminal and run npm run control.`)
 

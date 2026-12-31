@@ -2,15 +2,26 @@
 
 A Minecraft Java Edition project powered by Mineflayer and Mineflayer Pathfinder. The goal is to build a system that can eventually run a civilization in Minecraft. The first coordination experiment uses two bots sharing what they're working on.
 
-## Mining skill
+## Bot skills
 
-Bots stay online and idle until a mining task is submitted. Each bot runs one task at a time and takes its queued tasks in order. Both bots can work at the same time, and each task searches from its bot's current position.
+Bots stay idle until assigned a task. Each bot runs one task at a time and takes its queued tasks in order. Both bots can work at the same time.
 
 Each bot chooses its own nearby target and claims it in a shared in-memory table before pathfinding. Claims are keyed by dimension and block coordinates. If a bot encounters a claim, it logs the owner and tries another target. The table releases unfinished claims when a bot gives up or disconnects. It remembers completed locations for the current run.
 
-The reusable `mineBlocks(bot, blockName, count)` skill searches loaded chunks within 48 blocks of the bot and refreshes its candidates when it runs through a batch. After each server-confirmed break, it follows nearby matching drops and checks that they reached its inventory. It makes a final pass for missed drops nearby. The `collected` total measures the inventory increase across the whole task, including pickups between digs. If the bot stops before reaching the requested break count, the console reports why.
+The `mineBlocks(bot, blockName, count)` skill searches loaded chunks within 64 blocks of the task's starting position and refreshes its candidates when it runs through a batch. After each server-confirmed break, it follows nearby matching drops and checks that they reached its inventory. It makes a final pass for missed drops nearby. The `collected` total measures the inventory increase across the whole task, including pickups between digs. If the bot finds no targets, its report names the block and search radius.
 
 The bot skips the area within 16 horizontal blocks of world spawn by default. Set `avoidSpawnRadius` in `bot.js` to match your server's spawn protection radius, or to `0` to search around spawn.
+
+The `explore(bot, direction, distance)` skill uses short waypoints to travel north, south, east, or west for the requested number of horizontal blocks. It reports progress in that direction and the coordinates where the bot stopped. A chief can use exploration to move a bot into new terrain, then assign another mining search from there.
+
+When Pathfinder gets stuck walking to a mining target or exploring, the bot allows up to two replans within the movement timeout. The service log shows the bot's position, the next waypoint, and whether Pathfinder activated jump while trying to reach that waypoint.
+
+Finished tasks include a `status` and a human-readable `detail`.
+
+- `completed` means the bot reached the requested break count or exploration destination.
+- `partial` means the bot made progress but stopped short.
+- `failed` means the bot could not make progress or execution was interrupted by an error or disconnect.
+- `died` means the bot died during execution. The bot resumes queued work after respawning.
 
 ## Run locally
 
@@ -32,6 +43,7 @@ In a second terminal in the same directory, run `npm run control` to give the on
 status
 mine CivSimBot sand 2
 mine CivSimBot2 dirt 1
+explore CivSimBot north 64
 help
 ```
 
@@ -46,12 +58,13 @@ Send one request per line. Each request includes a string or integer `id` that t
 ```jsonl
 {"id":"list","method":"status"}
 {"id":"submit","method":"mine","params":{"bot":"CivSimBot","block":"sand","count":2}}
+{"id":"explore","method":"explore","params":{"bot":"CivSimBot2","direction":"north","distance":64}}
 {"id":"lookup","method":"task.get","params":{"taskId":1}}
 ```
 
-`status` lists ready bots, their active task and activity, and queued task IDs. `mine` returns the queued task and its server-assigned numeric `id`. Use that value as `taskId` for `task.get` to look up the current state or final result. The most recent 100 finished tasks are kept in memory until the service restarts. A `completed` mining task reached the requested break count. A `partial` task stopped short. Both include counts for blocks mined and items collected.
+`status` lists ready bots, their active task and activity, and queued task IDs. Both `mine` and `explore` return the queued task and its server-assigned numeric `id`. Use that value as `taskId` for `task.get`. Tasks start with a `state` of `queued` or `running`. When they finish, `result` contains the terminal `status`, `detail`, and any measured results. The most recent 100 finished tasks are kept in memory until the service restarts.
 
-Replies contain an `id` and either `result` or `error`. A client that stays connected also receives events such as `task.started`, `task.finished`, `task.failed`, and `task.canceled`. Events contain an `event` field and carry no request ID.
+Replies contain an `id` and either `result` or `error`. A client that stays connected also receives events such as `task.started`, `task.finished`, `task.failed`, and `task.died`. Events contain an `event` field and carry no request ID.
 
 ## Chief MCP adapter
 
@@ -69,8 +82,8 @@ Run the bot service with `npm start`. Configure a local MCP client to launch the
 ```
 
 1. Call `get_civilization_state` to see which bots are online, what task each is assigned, and what is queued.
-2. Call `delegate_mining_task` with a bot name, block name, and count. Keep the returned `taskId`.
-3. Call `get_task_report` with that `taskId` to check progress or get the outcome. Use the verified mined and collected totals to choose the next task.
+2. Call `delegate_mining_task` with a bot name, block name, and count, or `delegate_exploration_task` with a bot name, direction, and distance. Keep the returned `taskId`.
+3. Call `get_task_report` with that `taskId` to check progress or read the finished task's `outcome.status` and `outcome.detail`. Use the outcome to choose the next task.
 
 The adapter uses the same JSON socket as the terminal console. It presents the available workforce and task outcomes to the chief. The bots handle block selection, pathfinding, claims, and pickups.
 
@@ -78,7 +91,7 @@ The adapter uses the same JSON socket as the terminal console. It presents the a
 
 Set `OLLAMA_URL` to the base URL of your Ollama server and `OLLAMA_MODEL` to a model with tool calling enabled. With the bot service running, use `npm run chief`.
 
-Each launch starts with a hint to call `get_civilization_state`. The chief decides what to do after inspecting the state. It can delegate work to multiple bots and use reports to decide what to do next. The experiment allows up to four mining assignments, each for up to four blocks, with one task in flight per bot. The run ends when the chief finishes or the experiment reaches its limit.
+Each launch starts with a hint to call `get_civilization_state`. The chief decides what to do after inspecting the state. It can delegate work to multiple bots and use reports to decide what to do next. The experiment allows up to four assignments in total, with one task in flight per bot. The run ends when the chief finishes or the experiment reaches its limit.
 
 ### Observe a chief run
 

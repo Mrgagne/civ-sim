@@ -5,10 +5,11 @@ const { once } = require('node:events')
 const { createServer } = require('node:net')
 const { join } = require('node:path')
 const { createInterface } = require('node:readline')
+const { directions, taskStatuses, taskObjective, describeObjective } = require('./task-types')
 
 const controlDirectory = join(__dirname, '.civ-sim')
 const controlSocket = join(controlDirectory, 'control.sock')
-const help = 'Commands: mine <bot> <block> <count>, status, help'
+const help = 'Commands: mine <bot> <block> <count>, explore <bot> <north|south|east|west> <distance>, status, help'
 const taskHistoryLimit = 100
 
 function isObject(value) {
@@ -19,7 +20,7 @@ function isRequestId(value) {
   return typeof value === 'string' || Number.isSafeInteger(value)
 }
 
-async function startTaskConsole(executeMining) {
+async function startTaskConsole(executeTask) {
   const bots = new Map()
   const activeTasks = new Map()
   const finishedTasks = new Map()
@@ -35,56 +36,56 @@ async function startTaskConsole(executeMining) {
     }
   }
 
-  function finishTask(task, state, details = {}) {
-    Object.assign(task, details, { state })
+  function finishTask(task, result, code) {
+    if (!activeTasks.delete(task.id)) return
+    task.state = result.status
+    task.result = result
+    if (code) task.error = { code, message: result.detail }
     delete task.activity
-    activeTasks.delete(task.id)
     finishedTasks.set(task.id, task)
     if (finishedTasks.size > taskHistoryLimit) {
       finishedTasks.delete(finishedTasks.keys().next().value)
     }
+    const event = { failed: 'task.failed', died: 'task.died' }[result.status] || 'task.finished'
+    report(`[Task ${task.id} · ${task.bot}] ${result.status}. ${result.detail}`, { event, task })
   }
 
   async function runQueue(state) {
     if (state.running) return
-    while (state.queue.length > 0 && !state.signal.aborted) {
+    while (state.queue.length > 0 && state.alive && !state.signal.aborted) {
       const task = state.queue.shift()
+      const execution = new AbortController()
       state.running = task
+      state.execution = execution
       task.state = 'running'
-      task.activity = 'looking for targets'
+      task.activity = task.skill === 'explore' ? 'planning a route' : 'looking for targets'
       const label = `[Task ${task.id} · ${task.bot}]`
-      report(`${label} Mining ${task.count} ${task.blockName}.`, { event: 'task.started', task })
+      report(`${label} Started to ${describeObjective(taskObjective(task))}.`, { event: 'task.started', task })
       try {
         const onProgress = activity => {
           if (task.state !== 'running' || task.activity === activity) return
           task.activity = activity
           report(null, { event: 'task.progress', task })
         }
-        const result = await executeMining(state, task, onProgress)
-        if (!state.signal.aborted) {
-          const { mined, collected, stopReason } = result
-          finishTask(task, mined === task.count ? 'completed' : 'partial', { result })
-          const detail = stopReason ? ` ${stopReason}` : ''
-          report(`${label} Mined ${mined}/${task.count} ${task.blockName} and collected ${collected} item(s).${detail}`, {
-            event: 'task.finished', task
-          })
+        const result = await executeTask({ bot: state.bot, signal: execution.signal }, task, onProgress)
+        if (!taskStatuses.includes(result?.status) || typeof result.detail !== 'string' || !result.detail.trim()) {
+          throw new Error('The skill did not return a task status and detail.')
         }
+        finishTask(task, result)
       } catch (error) {
-        if (!state.signal.aborted) {
-          finishTask(task, 'failed', { error: { code: 'mining_failed', message: error.message } })
-          report(`${label} Failed: ${error.message}`, { event: 'task.failed', task })
-        }
+        finishTask(task, { status: 'failed', detail: error?.message || String(error) }, `${task.skill}_failed`)
       } finally {
         state.running = null
+        state.execution = null
       }
     }
   }
 
   function botStatus() {
-    return Array.from(bots.values(), ({ bot, running, queue }) => ({
+    return Array.from(bots.values()).filter(({ alive }) => alive).map(({ bot, running, queue }) => ({
       name: bot.username,
       state: running ? 'working' : 'idle',
-      activeTask: running,
+      activeTask: running?.state === 'running' ? running : null,
       queuedTaskIds: queue.map(task => task.id)
     }))
   }
@@ -105,27 +106,36 @@ async function startTaskConsole(executeMining) {
         if (!task) return fail('task_not_found', `Task ${params.taskId} was not found.`)
         return respond({ result: { task } })
       }
-      case 'mine': {
-        const { bot: name, block: blockName, count, runId } = params
-        if (typeof name !== 'string' || !name.trim() || typeof blockName !== 'string' || !blockName.trim() ||
-            !Number.isSafeInteger(count) || count < 1) {
-          return fail('invalid_params', 'Provide bot and block names and a positive whole-number count.')
+      case 'mine':
+      case 'explore': {
+        const { bot: name, block: blockName, count, direction, distance, runId } = params
+        if (typeof name !== 'string' || !name.trim()) {
+          return fail('invalid_params', 'Provide a bot name.')
+        }
+        if (method === 'mine' && (typeof blockName !== 'string' || !blockName.trim() ||
+            !Number.isSafeInteger(count) || count < 1)) {
+          return fail('invalid_params', 'Provide a block name and a positive whole-number count.')
+        }
+        if (method === 'explore' && (typeof direction !== 'string' || !Object.hasOwn(directions, direction) ||
+            !Number.isSafeInteger(distance) || distance < 1)) {
+          return fail('invalid_params', 'Provide north, south, east, or west and a positive whole-number distance.')
         }
         if (runId !== undefined && (typeof runId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(runId))) {
           return fail('invalid_params', 'Invalid chief run ID.')
         }
         const state = bots.get(name.toLowerCase())
-        if (!state) return fail('bot_unavailable', `Bot ${name} is not ready. Use status to list ready bots.`)
-        if (!state.bot.registry.blocksByName[blockName]?.diggable) {
+        if (!state?.alive) return fail('bot_unavailable', `Bot ${name} is not ready. Use status to list ready bots.`)
+        if (method === 'mine' && !state.bot.registry.blocksByName[blockName]?.diggable) {
           return fail('unknown_block', `Unknown or unmineable block: ${blockName}`)
         }
 
-        const task = { id: nextTaskId++, bot: state.bot.username, blockName, count, state: 'queued' }
+        const objective = method === 'mine' ? { blockName, count } : { direction, distance }
+        const task = { id: nextTaskId++, bot: state.bot.username, skill: method, ...objective, state: 'queued' }
         if (runId !== undefined) task.runId = runId
         activeTasks.set(task.id, task)
         state.queue.push(task)
         respond({ result: { task } })
-        report(`[Task ${task.id} · ${task.bot}] Queued ${count} ${blockName}.`, { event: 'task.queued', task })
+        report(`[Task ${task.id} · ${task.bot}] Queued to ${describeObjective(taskObjective(task))}.`, { event: 'task.queued', task })
         void runQueue(state)
         return
       }
@@ -135,22 +145,25 @@ async function startTaskConsole(executeMining) {
   }
 
   function handleText(line, reply) {
-    const [command, name, block, quantity, ...extra] = line.split(/\s+/)
+    const [command, name, target, quantity, ...extra] = line.split(/\s+/)
     if (command === 'help') return reply(help)
     if (command === 'status') {
       return dispatch('status', {}, ({ result }) => {
         if (result.bots.length === 0) return reply('No bots are ready yet.')
-        for (const { name, activeTask, queuedTaskIds } of result.bots) {
-          const activity = activeTask ? `task ${activeTask.id}, ${activeTask.activity}` : 'idle'
+        for (const { name, state, activeTask, queuedTaskIds } of result.bots) {
+          const activity = activeTask ? `task ${activeTask.id}, ${activeTask.activity}` : state
           reply(`${name}: ${activity}, ${queuedTaskIds.length} queued.`)
         }
       })
     }
-    if (command !== 'mine') return reply(`Unknown command. ${help}`)
-    if (!name || !block || !/^\d+$/.test(quantity || '') || extra.length) {
-      return reply('Usage: mine <bot> <block> <positive whole number>')
+    if (command !== 'mine' && command !== 'explore') return reply(`Unknown command. ${help}`)
+    if (!name || !target || !/^\d+$/.test(quantity || '') || extra.length) {
+      return reply(help)
     }
-    dispatch('mine', { bot: name, block, count: Number(quantity) }, ({ error }) => {
+    const objective = command === 'mine'
+      ? { block: target, count: Number(quantity) }
+      : { direction: target, distance: Number(quantity) }
+    dispatch(command, { bot: name, ...objective }, ({ error }) => {
       if (error) reply(error.message)
     })
   }
@@ -206,21 +219,38 @@ async function startTaskConsole(executeMining) {
     register(bot, signal) {
       if (signal.aborted) return
       const name = bot.username.toLowerCase()
-      const state = { bot, signal, queue: [], running: null }
+      const state = { bot, signal, alive: bot.isAlive !== false, queue: [], running: null, execution: null }
       bots.set(name, state)
+      function onDeath() {
+        state.alive = false
+        if (state.running?.state === 'running') {
+          finishTask(state.running, { status: 'died', detail: `The bot died while ${state.running.activity}.` })
+          state.execution.abort()
+        }
+      }
+      function onSpawn() {
+        if (state.alive) return
+        state.alive = true
+        report(`[${bot.username}] Respawned and ready for tasks.`, { event: 'bot.ready', bot: bot.username })
+        void runQueue(state)
+      }
+      bot.on('death', onDeath)
+      bot.on('spawn', onSpawn)
       signal.addEventListener('abort', () => {
         bots.delete(name)
-        const canceled = state.queue.splice(0)
-        if (state.running) canceled.unshift(state.running)
-        for (const task of canceled) {
-          finishTask(task, 'canceled', { error: { code: 'bot_disconnected', message: 'The bot disconnected.' } })
-          report(`[Task ${task.id} · ${task.bot}] Canceled because the bot disconnected.`, { event: 'task.canceled', task })
+        bot.off('death', onDeath)
+        bot.off('spawn', onSpawn)
+        const queued = state.queue.splice(0)
+        if (state.running?.state === 'running') {
+          finishTask(state.running, { status: 'failed', detail: 'The bot disconnected during the task.' }, 'bot_disconnected')
         }
-        report(`[${bot.username}] Offline. Canceled ${canceled.length} task(s).`, {
-          event: 'bot.offline', bot: bot.username, canceledTasks: canceled.length
-        })
+        state.execution?.abort()
+        for (const task of queued) {
+          finishTask(task, { status: 'failed', detail: 'The bot disconnected before starting the task.' }, 'bot_disconnected')
+        }
+        report(`[${bot.username}] Offline.`, { event: 'bot.offline', bot: bot.username })
       }, { once: true })
-      report(`[${bot.username}] Ready for mining tasks.`, { event: 'bot.ready', bot: bot.username })
+      if (state.alive) report(`[${bot.username}] Ready for tasks.`, { event: 'bot.ready', bot: bot.username })
     },
     close() {
       server.close()

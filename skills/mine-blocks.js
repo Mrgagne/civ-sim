@@ -1,7 +1,8 @@
 'use strict'
 
 const { goals: { GoalFollow, GoalLookAtBlock } } = require('mineflayer-pathfinder')
-const { setTimeout: delay } = require('node:timers/promises')
+const { defaultSearchDistance } = require('../task-types')
+const { walkToGoal } = require('./walk-to-goal')
 
 function countInventoryDrops(bot, dropTypes) {
   return dropTypes.reduce((total, type) => total + bot.inventory.count(type), 0)
@@ -23,6 +24,11 @@ async function collectDrops(bot, dropTypes, inventoryBefore, matchesDrop, signal
 
   let following = null
   let ticksWithoutDrop = 0
+  function stopFollowing() {
+    if (following) bot.pathfinder.setGoal(null)
+    following = null
+  }
+  signal?.addEventListener('abort', stopFollowing, { once: true })
   try {
     for (let tick = 0; tick < 100; tick += 2) {
       signal?.throwIfAborted()
@@ -42,11 +48,12 @@ async function collectDrops(bot, dropTypes, inventoryBefore, matchesDrop, signal
 
     return Math.max(0, countInventoryDrops(bot, dropTypes) - inventoryBefore)
   } finally {
-    if (following) bot.pathfinder.setGoal(null)
+    signal?.removeEventListener('abort', stopFollowing)
+    stopFollowing()
   }
 }
 
-async function digWithConfirmation(bot, block) {
+async function digWithConfirmation(bot, block, signal) {
   const { x, y, z } = block.position
   const sectionX = x >> 4
   const sectionY = y >> 4
@@ -56,6 +63,11 @@ async function digWithConfirmation(bot, block) {
   let confirm
   const confirmed = new Promise(resolve => { confirm = resolve })
   let timeout
+
+  function onAbort() {
+    bot.stopDigging()
+    confirm(false)
+  }
 
   function checkState(stateId) {
     const serverBlock = bot.registry.blocksByStateId[stateId]
@@ -84,43 +96,28 @@ async function digWithConfirmation(bot, block) {
   // Only a packet from the server can confirm that the block actually changed.
   bot._client.on('block_change', onBlockChange)
   bot._client.on('multi_block_change', onMultiBlockChange)
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     await bot.dig(block, true, 'raycast')
+    signal?.throwIfAborted()
     timeout = setTimeout(() => confirm(false), 2000)
-    return await confirmed
+    const changed = await confirmed
+    signal?.throwIfAborted()
+    return changed
   } finally {
     clearTimeout(timeout)
+    signal?.removeEventListener('abort', onAbort)
     bot._client.off('block_change', onBlockChange)
     bot._client.off('multi_block_change', onMultiBlockChange)
   }
 }
 
-async function approachBlock(bot, block, onProgress) {
+async function approachBlock(bot, block, onProgress, signal) {
   if (bot.canDigBlock(block) && bot.canSeeBlock(block)) return true
 
   onProgress?.(`walking to ${block.position}`)
-  const timeout = new AbortController()
-  let finishStalledPath
-  const stalled = new Promise(resolve => { finishStalledPath = resolve })
-  function onPathReset(reason) {
-    if (reason === 'stuck') finishStalledPath(false)
-  }
-  bot.on('path_reset', onPathReset)
-  try {
-    const goal = new GoalLookAtBlock(block.position, bot.world)
-    return await Promise.race([
-      bot.pathfinder.goto(goal).then(() => true),
-      stalled,
-      delay(15000, false, { signal: timeout.signal })
-    ])
-  } catch (error) {
-    if (error.name !== 'NoPath' && error.name !== 'Timeout') throw error
-    return false
-  } finally {
-    timeout.abort()
-    bot.off('path_reset', onPathReset)
-    bot.pathfinder.setGoal(null)
-  }
+  const goal = new GoalLookAtBlock(block.position, bot.world)
+  return !await walkToGoal(bot, goal, { signal })
 }
 
 function * findMiningTargets(bot, blockId, { origin, maxDistance, avoidSpawnRadius }) {
@@ -146,29 +143,33 @@ function * findMiningTargets(bot, blockId, { origin, maxDistance, avoidSpawnRadi
   }
 }
 
-async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnRadius = 0, claims, signal, origin, onProgress } = {}) {
+async function mineBlocks(bot, blockName, count, {
+  maxDistance = defaultSearchDistance, avoidSpawnRadius = 0, claims, signal, origin, onProgress
+} = {}) {
   if (!Number.isSafeInteger(count) || count < 0) {
     throw new Error('Mining count must be a nonnegative integer.')
   }
-  if (count === 0) return { mined: 0, collected: 0 }
+  if (count === 0) return { status: 'completed', detail: 'No blocks requested.', mined: 0, collected: 0 }
 
   const target = bot.registry.blocksByName[blockName]
   if (!target?.diggable) {
     throw new Error(`Unknown or unmineable block: ${blockName}`)
   }
 
+  const searchOrigin = (origin || bot.entity.position).floored()
   await bot.waitForChunksToLoad()
   signal?.throwIfAborted()
   const dropTypes = target.drops || []
   const inventoryAtStart = countInventoryDrops(bot, dropTypes)
   const missedDrops = []
   const logPrefix = `[${bot.username}]`
-  const positions = findMiningTargets(bot, target.id, { origin, maxDistance, avoidSpawnRadius })
+  const positions = findMiningTargets(bot, target.id, { origin: searchOrigin, maxDistance, avoidSpawnRadius })
   let mined = 0
   let unsuccessfulTargets = 0
-  let stopReason = 'Ran out of nearby targets.'
+  let stopReason = `No ${blockName} found within ${maxDistance} blocks in loaded, searchable terrain.`
   for (const position of positions) {
     signal?.throwIfAborted()
+    stopReason = `No more reachable, unclaimed ${blockName} targets within ${maxDistance} blocks.`
     let block = bot.blockAt(position)
     const currentFooting = bot.entity.position.floored().offset(0, -1, 0)
     if (block?.type !== target.id || position.equals(currentFooting)) continue
@@ -187,7 +188,7 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
         break
       }
       unsuccessfulTargets++
-      if (!await approachBlock(bot, block, onProgress)) {
+      if (!await approachBlock(bot, block, onProgress, signal)) {
         console.log(`${logPrefix} Couldn't reach ${blockName} at ${position}. Trying another target.`)
         continue
       }
@@ -207,7 +208,7 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
 
       try {
         onProgress?.(`digging ${blockName} at ${position}`)
-        if (!await digWithConfirmation(bot, block)) {
+        if (!await digWithConfirmation(bot, block, signal)) {
           stopReason = `Server did not confirm the dig at ${position}.`
           break
         }
@@ -249,7 +250,15 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
   }
 
   const collected = Math.max(0, countInventoryDrops(bot, dropTypes) - inventoryAtStart)
-  return { mined, collected, ...(mined < count ? { stopReason } : {}) }
+  const summary = `Mined ${mined}/${count} ${blockName} and collected ${collected} item(s).`
+  if (mined === count) return { status: 'completed', detail: summary, mined, collected }
+  return {
+    status: mined > 0 ? 'partial' : 'failed',
+    detail: `${stopReason} ${summary}`,
+    mined,
+    collected,
+    stopReason
+  }
 }
 
 module.exports = { mineBlocks }
