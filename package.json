@@ -5,7 +5,8 @@
   "description": "A Minecraft Java Edition bot with Mineflayer Pathfinder.",
   "scripts": {
     "start": "node --env-file-if-exists=.env bot.js",
-    "check": "node --check bot.js"
+    "control": "node control.js",
+    "check": "node --check bot.js && node --check block-claims.js && node --check skills/mine-blocks.js && node --check task-console.js && node --check control.js"
   },
   "engines": {
     "node": ">=22"
