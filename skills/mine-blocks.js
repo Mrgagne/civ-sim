@@ -13,26 +13,31 @@ function nearbyDrop(blockCenter, dropTypes, entity) {
   return item && dropTypes.includes(item.type) ? item : null
 }
 
-async function collectDrops(bot, blockCenter, dropTypes, inventoryBefore, nearbyBefore, signal) {
+function isNewDrop(entity, blockCenter, dropTypes, nearbyBefore) {
+  const item = nearbyDrop(blockCenter, dropTypes, entity)
+  return item && item.count > (nearbyBefore.get(entity.id) || 0)
+}
+
+async function collectDrops(bot, dropTypes, inventoryBefore, matchesDrop, signal) {
   if (dropTypes.length === 0) return 0
 
   let following = null
+  let ticksWithoutDrop = 0
   try {
     for (let tick = 0; tick < 100; tick += 2) {
       signal?.throwIfAborted()
       const pickedUp = countInventoryDrops(bot, dropTypes) - inventoryBefore
       if (pickedUp > 0) return pickedUp
 
-      const drop = bot.nearestEntity(entity => {
-        const item = nearbyDrop(blockCenter, dropTypes, entity)
-        return item && item.count > (nearbyBefore.get(entity.id) || 0)
-      })
+      const drop = bot.nearestEntity(matchesDrop)
+      ticksWithoutDrop = drop ? 0 : ticksWithoutDrop + 2
       if (drop !== following) {
         following = drop
         bot.pathfinder.setGoal(drop ? new GoalFollow(drop, 0) : null, Boolean(drop))
       }
 
       await bot.waitForTicks(2)
+      if (ticksWithoutDrop >= 20) break
     }
 
     return Math.max(0, countInventoryDrops(bot, dropTypes) - inventoryBefore)
@@ -90,14 +95,22 @@ async function digWithConfirmation(bot, block) {
   }
 }
 
-async function approachBlock(bot, block) {
+async function approachBlock(bot, block, onProgress) {
   if (bot.canDigBlock(block) && bot.canSeeBlock(block)) return true
 
+  onProgress?.(`walking to ${block.position}`)
   const timeout = new AbortController()
+  let finishStalledPath
+  const stalled = new Promise(resolve => { finishStalledPath = resolve })
+  function onPathReset(reason) {
+    if (reason === 'stuck') finishStalledPath(false)
+  }
+  bot.on('path_reset', onPathReset)
   try {
     const goal = new GoalLookAtBlock(block.position, bot.world)
     return await Promise.race([
       bot.pathfinder.goto(goal).then(() => true),
+      stalled,
       delay(15000, false, { signal: timeout.signal })
     ])
   } catch (error) {
@@ -105,11 +118,35 @@ async function approachBlock(bot, block) {
     return false
   } finally {
     timeout.abort()
+    bot.off('path_reset', onPathReset)
     bot.pathfinder.setGoal(null)
   }
 }
 
-async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnRadius = 0, claims, signal, origin } = {}) {
+function * findMiningTargets(bot, blockId, { origin, maxDistance, avoidSpawnRadius }) {
+  const tried = new Set()
+  while (true) {
+    const positions = bot.findBlocks({
+      point: origin,
+      matching: blockId,
+      maxDistance,
+      count: 32,
+      useExtraInfo: ({ position }) => {
+        if (tried.has(position.toString())) return false
+        if (avoidSpawnRadius === 0) return true
+        const { x, z } = position
+        return Math.max(Math.abs(x - bot.spawnPoint.x), Math.abs(z - bot.spawnPoint.z)) > avoidSpawnRadius
+      }
+    })
+    if (positions.length === 0) return
+    for (const position of positions) {
+      tried.add(position.toString())
+      yield position
+    }
+  }
+}
+
+async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnRadius = 0, claims, signal, origin, onProgress } = {}) {
   if (!Number.isSafeInteger(count) || count < 0) {
     throw new Error('Mining count must be a nonnegative integer.')
   }
@@ -122,25 +159,19 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
 
   await bot.waitForChunksToLoad()
   signal?.throwIfAborted()
-  const positions = bot.findBlocks({
-    point: origin,
-    matching: target.id,
-    maxDistance,
-    count: Math.max(32, count),
-    useExtraInfo: avoidSpawnRadius > 0 ? block => {
-      const { x, z } = block.position
-      return Math.max(Math.abs(x - bot.spawnPoint.x), Math.abs(z - bot.spawnPoint.z)) > avoidSpawnRadius
-    } : false
-  })
-
-  let mined = 0
-  let collected = 0
   const dropTypes = target.drops || []
+  const inventoryAtStart = countInventoryDrops(bot, dropTypes)
+  const missedDrops = []
   const logPrefix = `[${bot.username}]`
+  const positions = findMiningTargets(bot, target.id, { origin, maxDistance, avoidSpawnRadius })
+  let mined = 0
+  let unsuccessfulTargets = 0
+  let stopReason = 'Ran out of nearby targets.'
   for (const position of positions) {
     signal?.throwIfAborted()
     let block = bot.blockAt(position)
-    if (block?.type !== target.id) continue
+    const currentFooting = bot.entity.position.floored().offset(0, -1, 0)
+    if (block?.type !== target.id || position.equals(currentFooting)) continue
 
     const claim = claims?.tryClaim(bot.game.dimension, position, bot)
     if (claim?.heldBy) {
@@ -151,7 +182,15 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
     if (claim) console.log(`${logPrefix} Claimed ${blockName} at ${position}.`)
 
     try {
-      if (!await approachBlock(bot, block)) continue
+      if (unsuccessfulTargets === 32) {
+        stopReason = 'Tried 32 targets without another confirmed break.'
+        break
+      }
+      unsuccessfulTargets++
+      if (!await approachBlock(bot, block, onProgress)) {
+        console.log(`${logPrefix} Couldn't reach ${blockName} at ${position}. Trying another target.`)
+        continue
+      }
       signal?.throwIfAborted()
 
       block = bot.blockAt(position)
@@ -167,8 +206,9 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
       }
 
       try {
+        onProgress?.(`digging ${blockName} at ${position}`)
         if (!await digWithConfirmation(bot, block)) {
-          console.warn(`${logPrefix} Server did not confirm the dig at ${position}. Stopping the mining run.`)
+          stopReason = `Server did not confirm the dig at ${position}.`
           break
         }
       } catch (error) {
@@ -178,13 +218,16 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
 
       claim?.markMined()
       mined++
+      unsuccessfulTargets = 0
       console.log(`${logPrefix} Mined ${blockName} at ${position} (${mined}/${count}).`)
-      const pickedUp = await collectDrops(bot, blockCenter, dropTypes, inventoryBefore, nearbyBefore, signal)
-      collected += pickedUp
+      const matchesDrop = entity => isNewDrop(entity, blockCenter, dropTypes, nearbyBefore)
+      onProgress?.(`collecting drops at ${position}, ${mined}/${count} mined`)
+      const pickedUp = await collectDrops(bot, dropTypes, inventoryBefore, matchesDrop, signal)
       if (pickedUp > 0) {
         const inventoryNow = countInventoryDrops(bot, dropTypes)
         console.log(`${logPrefix} Picked up ${pickedUp} item(s) from ${blockName}. Inventory now holds ${inventoryNow} matching item(s).`)
       } else if (dropTypes.length > 0) {
+        missedDrops.push(matchesDrop)
         console.warn(`${logPrefix} No ${blockName} drops reached the inventory after mining at ${position}.`)
       }
       if (mined === count) break
@@ -193,7 +236,20 @@ async function mineBlocks(bot, blockName, count, { maxDistance = 48, avoidSpawnR
     }
   }
 
-  return { mined, collected }
+  if (missedDrops.length > 0) {
+    const matchesMissedDrop = entity => entity.position.distanceTo(bot.entity.position) <= 8 &&
+      missedDrops.some(matchesDrop => matchesDrop(entity))
+    for (let attempt = 0; attempt < missedDrops.length && bot.nearestEntity(matchesMissedDrop); attempt++) {
+      onProgress?.(`recovering nearby drops, ${mined}/${count} mined`)
+      const inventoryBefore = countInventoryDrops(bot, dropTypes)
+      const recovered = await collectDrops(bot, dropTypes, inventoryBefore, matchesMissedDrop, signal)
+      if (!recovered) break
+      console.log(`${logPrefix} Recovered ${recovered} nearby ${blockName} item(s).`)
+    }
+  }
+
+  const collected = Math.max(0, countInventoryDrops(bot, dropTypes) - inventoryAtStart)
+  return { mined, collected, ...(mined < count ? { stopReason } : {}) }
 }
 
 module.exports = { mineBlocks }

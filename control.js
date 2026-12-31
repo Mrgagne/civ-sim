@@ -4,7 +4,10 @@ const { createConnection } = require('node:net')
 const { controlSocket } = require('./task-console')
 
 const socket = createConnection(controlSocket)
-socket.on('connect', () => process.stdin.pipe(socket))
+socket.on('connect', () => {
+  socket.write(process.argv.includes('--json') ? 'json\n' : 'help\n')
+  process.stdin.pipe(socket)
+})
 socket.pipe(process.stdout, { end: false })
 socket.on('error', error => {
   process.exitCode = 1

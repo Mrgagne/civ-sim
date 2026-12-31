@@ -6,13 +6,17 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env bot.js",
     "control": "node control.js",
-    "check": "node --check bot.js && node --check block-claims.js && node --check skills/mine-blocks.js && node --check task-console.js && node --check control.js"
+    "chief": "node --env-file-if-exists=.env chief.js",
+    "chief:mcp": "node chief-mcp.js",
+    "check": "node --check bot.js && node --check block-claims.js && node --check skills/mine-blocks.js && node --check task-console.js && node --check control.js && node --check chief-mcp.js && node --check chief.js"
   },
   "engines": {
     "node": ">=22"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "mineflayer": "^4.39.1",
-    "mineflayer-pathfinder": "^2.4.5"
+    "mineflayer-pathfinder": "^2.4.5",
+    "zod": "^4.6.7"
   }
 }

@@ -78,8 +78,8 @@ async function prepareBot({ bot, ready }) {
 }
 
 async function run() {
-  const tasks = await startTaskConsole(({ bot, signal }, { blockName, count }) => {
-    return mineBlocks(bot, blockName, count, { avoidSpawnRadius, claims, signal })
+  const tasks = await startTaskConsole(({ bot, signal }, { blockName, count }, onProgress) => {
+    return mineBlocks(bot, blockName, count, { avoidSpawnRadius, claims, signal, onProgress })
   })
   console.log(`Connecting to ${host}:${port} using ${auth} authentication. Open another terminal and run npm run control.`)
 
